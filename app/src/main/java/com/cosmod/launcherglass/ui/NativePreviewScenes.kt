@@ -127,9 +127,7 @@ internal object NativePreviewScenes {
         }
         val shape=Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888).apply {
             val path=Path().apply {
-                val bounds=RectF(0f,0f,width.toFloat(),height.toFloat())
-                val native=com.cosmod.launcherglass.ui.onextbox.addOplusSmoothRoundRect(this,bounds,kind.corner,3f)
-                if(!native || isEmpty){reset();addRoundRect(bounds,kind.corner,kind.corner,Path.Direction.CW)}
+                kind.setOutline(this,RectF(0f,0f,width.toFloat(),height.toFloat()))
             }
             Canvas(this).drawPath(path,Paint(Paint.ANTI_ALIAS_FLAG).apply {color=Color.WHITE})
         }
