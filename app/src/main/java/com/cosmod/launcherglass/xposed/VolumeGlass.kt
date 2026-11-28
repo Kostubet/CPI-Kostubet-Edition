@@ -22,7 +22,6 @@ import java.util.WeakHashMap
 /** Reuse the volume window compositor blur and add an optical finish to the inactive track. */
 internal object VolumeGlass {
     private const val TYPE="com.oplus.systemui.volume.OplusVolumeSeekBar"
-    private const val LEGACY_TRACK="com.coui.appcompat.seekbar.COUIVerticalSeekBar"
     private val targets=WeakHashMap<View,Plate>()
     fun snapshotPreview(): com.cosmod.launcherglass.ui.NativePreviewScenes.Scene? {
         val candidates = targets.strongSnapshot().filter { (view, plate) ->
@@ -63,24 +62,53 @@ internal object VolumeGlass {
         var blurDrawable:WeakReference<Any>?=null
     }
 
-    private class LegacyTrack(type:Class<*>) {
-        private val owner=generateSequence(type.superclass as Class<*>?) {it.superclass}
-            .first {it.name==LEGACY_TRACK}
-        val onDraw:Method=owner.getDeclaredMethod("onDraw",Canvas::class.java)
-        private val background=owner.getDeclaredField("mBackgroundRect").apply {isAccessible=true}
-        private val progress=owner.getDeclaredField("mProgressRect").apply {isAccessible=true}
-        private val corner=owner.getDeclaredField("mCurBackgroundRadius").apply {isAccessible=true}
-        val blur=runCatching {LegacyBlur(type)}.getOrNull()
+    private fun Class<*>.findMethod(name: String, vararg args: Class<*>): Method? =
+        generateSequence(this) { it.superclass }.firstNotNullOfOrNull { owner ->
+            runCatching { owner.getDeclaredMethod(name, *args).apply { isAccessible = true } }.getOrNull()
+        }
 
-        fun read(view:View,plate:Plate) {
-            plate.track.set(background.get(view) as Rect)
-            plate.progress.set(progress.get(view) as Rect)
-            plate.corner=corner.getFloat(view)
+    private class Track(type: Class<*>) {
+        val onDraw = checkNotNull(type.findMethod("onDraw", Canvas::class.java))
+        val applyBlur = type.findMethod("applyBarBlurRadiusPx", Int::class.javaPrimitiveType!!)
+        private val background = rectReader(type, "copyBackgroundRect", "mBackgroundRect")
+        private val progress = rectReader(type, "copyProgressRect", "mProgressRect")
+
+        init {
+            check(onDraw.declaringClass != View::class.java) { "No native volume track draw method" }
+        }
+
+        fun read(view: View, plate: Plate) {
+            background(view, plate.track)
+            progress(view, plate.progress)
+            val radius = runCatching {
+                NativeIconAccess.call(view, "getCurBackgroundRadius") as? Number
+                    ?: NativeIconAccess.field(view, "mCurBackgroundRadius") as? Number
+            }.getOrNull()
+            val limit = minOf(plate.track.width(), plate.track.height()) * .5f
+            plate.corner = radius?.toFloat()?.takeIf { it.isFinite() && it >= 0f } ?: limit
+        }
+
+        private fun rectReader(type: Class<*>, method: String, field: String): (View, Rect) -> Unit {
+            val copy = type.findMethod(method, Rect::class.java)
+            if (copy != null) return { view, out ->
+                out.setEmpty()
+                copy.invoke(view, out)
+            }
+            val member = generateSequence(type) { it.superclass }.firstNotNullOfOrNull { owner ->
+                runCatching { owner.getDeclaredField(field).apply { isAccessible = true } }.getOrNull()
+            } ?: error("Missing volume track geometry: $method or $field")
+            check(member.type == Rect::class.java || member.type == RectF::class.java) { "Unsupported volume track geometry" }
+            return { view, out ->
+                when (val value = member.get(view)) {
+                    is Rect -> out.set(value)
+                    is RectF -> value.roundOut(out)
+                    else -> out.setEmpty()
+                }
+            }
         }
     }
 
-    private class LegacyBlur(type:Class<*>) {
-        private val drawable=type.getDeclaredMethod("getBackgroundBlurDrawable").apply {isAccessible=true}
+    private class LegacyBlur(private val drawable: Method) {
         private val radius=drawable.returnType.getDeclaredField("mBlurRadius").apply {isAccessible=true}
         private val setter=drawable.returnType.getMethod("setBlurRadius",Int::class.javaPrimitiveType)
 
@@ -164,16 +192,8 @@ internal object VolumeGlass {
         }
         runCatching {
             val type=XposedHelpers.findClass(TYPE,loader)
-            val modernDraw=runCatching {type.getDeclaredMethod("onDraw",Canvas::class.java)}.getOrNull()
-            val legacy=if(modernDraw==null)LegacyTrack(type) else null
-            val onDraw=modernDraw ?: checkNotNull(legacy).onDraw
-            val track=modernDraw?.let {type.getDeclaredMethod("copyBackgroundRect",Rect::class.java).apply {isAccessible=true}}
-            val progress=modernDraw?.let {type.getDeclaredMethod("copyProgressRect",Rect::class.java).apply {isAccessible=true}}
-            val apply=modernDraw?.let {
-                type.getDeclaredMethod("applyBarBlurRadiusPx",Int::class.javaPrimitiveType).apply {isAccessible=true}
-            }
-            setBlur=apply
-            legacyBlur=legacy?.blur
+            val track=Track(type)
+            val apply=track.applyBlur
             // The OEM derives the full portrait container and touch geometry from
             // this resource. Scale the layout input, never just stretch the paint.
             heightIds.clear()
@@ -198,51 +218,59 @@ internal object VolumeGlass {
                     }
                 })
             }
-            if(apply!=null)hooks+=XposedBridge.hookMethod(apply,object:XC_MethodHook(){
-                override fun beforeHookedMethod(param:MethodHookParam){
-                    val view=param.thisObject as View
-                    val plate=targets.getOrPut(view){Plate()}
-                    val native=param.args[0] as Int
-                    val desired=scaledRadius(view,native)
-                    plate.nativeBlur=native
-                    plate.appliedBlur=desired
-                    param.args[0]=desired
+            if (apply != null) {
+                runCatching {
+                    hooks += XposedBridge.hookMethod(apply, object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            val view = param.thisObject as? View ?: return
+                            if (!type.isInstance(view)) return
+                            val plate = targets.getOrPut(view) { Plate() }
+                            val native = param.args[0] as Int
+                            val desired = scaledRadius(view, native)
+                            plate.nativeBlur = native
+                            plate.appliedBlur = desired
+                            param.args[0] = desired
+                        }
+                    })
+                    setBlur = apply
+                }.onFailure {
+                    GlassLogger.limited("VolumeGlass", "blurHook") { "Native blur radius hook unavailable: ${it.message}" }
                 }
-            })
-            hooks+=XposedBridge.hookMethod(onDraw,object:XC_MethodHook(){
+            }
+            if (setBlur == null) {
+                legacyBlur = runCatching { type.findMethod("getBackgroundBlurDrawable")?.let(::LegacyBlur) }.getOrNull()
+            }
+            hooks+=XposedBridge.hookMethod(track.onDraw,object:XC_MethodHook(){
                 override fun afterHookedMethod(param:MethodHookParam){
-                    val view=param.thisObject as View
-                    if(legacy!=null && !type.isInstance(view))return
+                    val view=param.thisObject as? View ?: return
+                    if(!type.isInstance(view))return
                     val canvas=param.args[0] as Canvas
                     if (NativeMaterialPreview.active(com.cosmod.launcherglass.util.SurfacePreviewKind.VOLUME)) return
                     if(param.hasThrowable() || !view.isShown || !canvas.isHardwareAccelerated)return
                     runCatching {
                         val plate=targets.getOrPut(view){Plate()}
-                        if(legacy!=null){
-                            legacy.read(view,plate)
-                            if(plate.track.isEmpty)return
-                            legacy.blur?.update(view,plate)
-                        }else{
-                            track?.invoke(view,plate.track)
-                            if(plate.track.isEmpty)return
-                            progress?.invoke(view,plate.progress)
-                            plate.corner=(NativeIconAccess.call(view,"getCurBackgroundRadius") as? Float)
-                                ?: minOf(plate.track.width(),plate.track.height())*.5f
+                        track.read(view,plate)
+                        if(plate.track.isEmpty)return
+                        runCatching {
+                            legacyBlur?.update(view,plate)
                             val native=plate.nativeBlur
-                            if(apply!=null && native!=null){
+                            val method=setBlur
+                            if(method!=null && native!=null){
                                 val desired=scaledRadius(view,native)
                                 if(plate.appliedBlur!=desired){
-                                    XposedBridge.invokeOriginalMethod(apply,view,arrayOf(desired))
+                                    XposedBridge.invokeOriginalMethod(method,view,arrayOf(desired))
                                     plate.appliedBlur=desired
                                 }
                             }
+                        }.onFailure {
+                            GlassLogger.limited("VolumeGlass","blurUpdate") {"Native blur radius retained: ${it.message}"}
                         }
                         drawFinish(canvas,view,plate)
                     }.onFailure {GlassLogger.limited("VolumeGlass","draw") {"Native volume retained: "+it.javaClass.simpleName}}
                 }
             })
             GlassLogger.limited("VolumeGlass","binding") {
-                if(legacy!=null)"Using COUI volume track (compositor blur: ${legacy.blur!=null})" else "Using Oplus volume track"
+                "Using ${track.onDraw.declaringClass.simpleName} volume track (radius control: ${setBlur!=null || legacyBlur!=null})"
             }
         }.onFailure {
             hooks.forEach {it.unhook()}

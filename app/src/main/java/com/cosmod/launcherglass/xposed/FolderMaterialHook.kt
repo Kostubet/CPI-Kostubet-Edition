@@ -3,6 +3,7 @@ package com.cosmod.launcherglass.xposed
 import android.content.Context
 import android.graphics.*
 import android.graphics.drawable.Drawable
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.View
@@ -35,15 +36,17 @@ internal object FolderMaterialHook {
             background.transformMatrixToGlobal(transform)
             view.transformMatrixToLocal(transform)
             val bounds = RectF(local).apply { transform.mapRect(this) }
-            val radius = (NativeIconAccess.call(view, "getItemRadius") as? Number)?.toFloat()?.takeIf {it>0f}
-                ?: kind.corner*minOf(local.width(),local.height())/minOf(kind.previewWidth,kind.previewHeight)
-            val path = nativePath(view, local, radius, info, spanX, spanY)?.path ?: Path().apply {
-                val bounds=RectF(local)
-                @Suppress("UNCHECKED_CAST")
-                val clip=field(view,"mSmoothClipPathFunction") as? BiConsumer<Path,RectF>
-                runCatching {clip?.accept(this,bounds)}
-                if(isEmpty)com.cosmod.launcherglass.ui.onextbox.addOplusSmoothRoundRect(this,bounds,radius,3f)
-                if(isEmpty)addRoundRect(bounds,radius,radius,Path.Direction.CW)
+            val path = if (fixedFolderOutline) Path().apply { kind.setOutline(this, RectF(local)) }
+            else {
+                val radius = (NativeIconAccess.call(view, "getItemRadius") as? Number)?.toFloat()?.takeIf { it > 0f }
+                    ?: kind.cornerRadius(local.width().toFloat(), local.height().toFloat())
+                nativePath(view, local, radius, info, spanX, spanY)?.path ?: Path().apply {
+                    val localBounds = RectF(local)
+                    @Suppress("UNCHECKED_CAST")
+                    val clip = field(view, "mSmoothClipPathFunction") as? BiConsumer<Path, RectF>
+                    runCatching { clip?.accept(this, localBounds) }
+                    if (isEmpty) kind.setOutline(this, localBounds, radius)
+                }
             }
             path.transform(transform)
             val scene = runCatching {
@@ -108,6 +111,7 @@ internal object FolderMaterialHook {
         return node
     }
     private val main=Handler(Looper.getMainLooper())
+    private val fixedFolderOutline = Build.VERSION.SDK_INT >= 37
     private val converted=WeakHashMap<Any,Boolean>()
     private val nativeShapes=android.util.LruCache<String,Path>(24)
     private val geometryLogs=HashSet<String>()
@@ -169,45 +173,57 @@ internal object FolderMaterialHook {
         var drawingHost:View?=null
         override fun draw(canvas:Canvas){
             val host=callback as? View
-            val view=drawingHost ?: host?.takeIf {it.background===this || (it as? ImageView)?.drawable===this} ?: source.get() ?: host ?: return
-            if(!enabled(source.get())) {fallback?.bounds=bounds;fallback?.draw(canvas);return}
+            val sourceView=source.get()
+            val view=drawingHost ?: host?.takeIf {it.background===this || (it as? ImageView)?.drawable===this} ?: sourceView ?: host ?: return
+            if(!enabled(sourceView)) {fallback?.bounds=bounds;fallback?.draw(canvas);return}
             val native=owner?.get()
-            val old=fallback?.bounds?.let(::Rect)
-            val outline=Outline()
-            try {fallback?.bounds=bounds;fallback?.getOutline(outline)}finally{if(old!=null)fallback?.bounds=old}
-            val radius=try {native?.let {XposedHelpers.getFloatField(it,"mRadius")}}catch(_:Throwable){null}
-                ?: outline.radius.coerceAtLeast(0f)
             val span=if(native!=null)field(native,"mCreateSpanXY") as? IntArray else null
-            val info=source.get()?.tag
+            val info=sourceView?.let {runCatching {NativeIconAccess.call(it,"getFolderInfo")}.getOrNull() ?: it.tag}
             val sx=(try {info?.let {XposedHelpers.callMethod(it,"getSpanX")} as? Int}catch(_:Throwable){null}) ?: span?.getOrNull(0) ?: 1
             val sy=(try {info?.let {XposedHelpers.callMethod(it,"getSpanY")} as? Int}catch(_:Throwable){null}) ?: span?.getOrNull(1) ?: 1
+            val kind=sourceView?.takeIf {fixedFolderOutline}?.let {FolderPreviewKind.classify(it.javaClass.name,sx,sy)}
+            val radius=kind?.cornerRadius(bounds.width().toFloat(),bounds.height().toFloat())
+                ?: runCatching {native?.let {XposedHelpers.getFloatField(it,"mRadius")}}.getOrNull()
+                ?: fallbackRadius()
             val path=cachedPath
             if(cachedBounds!=bounds || cachedRadius!=radius || cachedInfo!==info || cachedSpanX!=sx || cachedSpanY!=sy || cachedRevision!=geometryRevision){
-            path.reset()
-            pathFingerprint=null
-            if(native!=null){
-                nativePath(view,bounds,radius,info,sx,sy)?.let {path.set(it.path);pathFingerprint=it.descriptor}
-            }
-            @Suppress("UNCHECKED_CAST")
-            val clip=field(view,"mSmoothClipPathFunction") as? BiConsumer<Path,RectF>
-            if(path.isEmpty && clip!=null)try {
-                clip.accept(path,RectF(bounds))
-                if(!path.isEmpty)pathFingerprint=SurfaceMaterial.descriptor("smooth",System.identityHashCode(clip))
-            }catch(_:Throwable){}
-            if(path.isEmpty && native!=null)try {
-                val manager=XposedHelpers.findClass("com.android.launcher3.util.SmoothRoundedManager",view.context.classLoader)
-                XposedHelpers.callStaticMethod(manager,"createIconFolderClipPath",path,RectF(bounds),radius,radius,sx,sy)
-                if(!path.isEmpty)pathFingerprint=SurfaceMaterial.descriptor("icon",sx,sy)
-            }catch(_:Throwable){}
-            cachedBounds.set(bounds);cachedRadius=radius;cachedInfo=info;cachedSpanX=sx;cachedSpanY=sy;cachedRevision=geometryRevision
+                path.reset()
+                pathFingerprint=null
+                if(kind!=null){
+                    kind.setOutline(path,RectF(bounds),radius)
+                    pathFingerprint=SurfaceMaterial.descriptor(kind)
+                }else{
+                    if(native!=null){
+                        nativePath(view,bounds,radius,info,sx,sy)?.let {path.set(it.path);pathFingerprint=it.descriptor}
+                    }
+                    @Suppress("UNCHECKED_CAST")
+                    val clip=field(view,"mSmoothClipPathFunction") as? BiConsumer<Path,RectF>
+                    if(path.isEmpty && clip!=null)try {
+                        clip.accept(path,RectF(bounds))
+                        if(!path.isEmpty)pathFingerprint=SurfaceMaterial.descriptor("smooth",System.identityHashCode(clip))
+                    }catch(_:Throwable){}
+                    if(path.isEmpty && native!=null)try {
+                        val manager=XposedHelpers.findClass("com.android.launcher3.util.SmoothRoundedManager",view.context.classLoader)
+                        XposedHelpers.callStaticMethod(manager,"createIconFolderClipPath",path,RectF(bounds),radius,radius,sx,sy)
+                        if(!path.isEmpty)pathFingerprint=SurfaceMaterial.descriptor("icon",sx,sy)
+                    }catch(_:Throwable){}
+                }
+                cachedBounds.set(bounds);cachedRadius=radius;cachedInfo=info;cachedSpanX=sx;cachedSpanY=sy;cachedRevision=geometryRevision
             }
             if(!logged){logged=true;GlassLogger.i("FolderMaterial","Native shape: radius=$radius, path=${!path.isEmpty}, bounds=$bounds, callback=${callback?.javaClass?.simpleName}")}
             fun drawPanel(target:Canvas){
-                if(!SurfaceMaterial.draw(target,bounds,view,this,radius,path.takeUnless {it.isEmpty},alpha=opacity,style=style(source.get() ?: view,native!=null && sx>1 && sy>1),nativeShape=if(path.isEmpty)fallback else null,pathFingerprint=pathFingerprint,fallback=fallback)){
+                if(!SurfaceMaterial.draw(target,bounds,view,this,radius,path.takeUnless {it.isEmpty},alpha=opacity,style=style(sourceView ?: view,native!=null && sx>1 && sy>1),nativeShape=if(path.isEmpty)fallback else null,pathFingerprint=pathFingerprint,fallback=fallback)){
                     fallback?.bounds=bounds;fallback?.draw(target)
                 }
             }
             drawPanel(canvas)
+        }
+        private fun fallbackRadius():Float {
+            val drawable=fallback ?: return 0f
+            val old=Rect(drawable.bounds)
+            val outline=Outline()
+            try {drawable.bounds=bounds;drawable.getOutline(outline)}finally{drawable.bounds=old}
+            return outline.radius.coerceAtLeast(0f)
         }
         override fun setAlpha(alpha:Int){if(opacity!=alpha){opacity=alpha;invalidateSelf()}}
         override fun getAlpha()=opacity
@@ -309,15 +325,26 @@ internal object FolderMaterialHook {
                     // Native hover/resize hides mBgView and enters this overload.
                     // Its stock new-blur branch accepts only BlurTransitionDrawable.
                     val bounds=XposedHelpers.callStaticMethod(type,"toConvertBgBounds",params,view) as? Rect ?: return
-                    val radius=(XposedHelpers.callMethod(params,"getRadius") as? Number)?.toFloat() ?: return
                     val info=param.args.getOrNull(2) ?: view.tag
-                    val sx=(info?.let {XposedHelpers.callMethod(it,"getSpanX")} as? Int) ?: 1
-                    val sy=(info?.let {XposedHelpers.callMethod(it,"getSpanY")} as? Int) ?: 1
-                    val shape=nativePath(view,bounds,radius,info,sx,sy)
+                    val sx=(info?.let {NativeIconAccess.call(it,"getSpanX")} as? Number)?.toInt() ?: 1
+                    val sy=(info?.let {NativeIconAccess.call(it,"getSpanY")} as? Number)?.toInt() ?: 1
+                    val kind=if(fixedFolderOutline)FolderPreviewKind.classify(view.javaClass.name,sx,sy) else null
+                    val radius=kind?.cornerRadius(bounds.width().toFloat(),bounds.height().toFloat())
+                        ?: (XposedHelpers.callMethod(params,"getRadius") as? Number)?.toFloat() ?: return
+                    val shape=if(kind==null)nativePath(view,bounds,radius,info,sx,sy) else null
                     val path=shape?.path ?: Path()
-                    val manager=XposedHelpers.findClass("com.android.launcher3.util.SmoothRoundedManager",loader)
-                    if(path.isEmpty)XposedHelpers.callStaticMethod(manager,"createIconFolderClipPath",path,RectF(bounds),radius,radius,sx,sy)
-                    val fingerprint=shape?.descriptor ?: SurfaceMaterial.descriptor("icon",sx,sy)
+                    val fingerprint=when {
+                        kind!=null->{
+                            kind.setOutline(path,RectF(bounds),radius)
+                            SurfaceMaterial.descriptor(kind)
+                        }
+                        shape!=null->shape.descriptor
+                        else->{
+                            val manager=XposedHelpers.findClass("com.android.launcher3.util.SmoothRoundedManager",loader)
+                            XposedHelpers.callStaticMethod(manager,"createIconFolderClipPath",path,RectF(bounds),radius,radius,sx,sy)
+                            SurfaceMaterial.descriptor("icon",sx,sy)
+                        }
+                    }
                     if(SurfaceMaterial.draw(canvas,bounds,view,material,radius,path,alpha=material.alpha,style=style(view,sx>1 && sy>1),pathFingerprint=fingerprint)){
                         if(converted.put(param.thisObject,true)==null)GlassLogger.i("FolderMaterial","Native hover/resize material: bounds=$bounds, radius=$radius")
                         param.result=null

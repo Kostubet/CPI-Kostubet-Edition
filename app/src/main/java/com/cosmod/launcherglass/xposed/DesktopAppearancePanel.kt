@@ -31,6 +31,7 @@ import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.animation.doOnEnd
@@ -106,9 +107,11 @@ internal object DesktopAppearancePanel {
         val segments = runCatching { AppearanceSegmentContract(loader) }.getOrNull()
     }
 
-    fun contract(loader: ClassLoader) = Contract(loader)
+    fun contract(loader: ClassLoader): Contract? = runCatching { Contract(loader) }.onFailure {
+        GlassLogger.limited("DesktopAppearance", "nativeSlider") { "COUI appearance slider unavailable: ${it.message}" }
+    }.getOrNull()
 
-    fun open(host: Activity, native: Contract): Dialog? {
+    fun open(host: Activity, native: Contract?): Dialog? {
         val stored = host.contentResolver.call(Keys.CONTENT_URI, Keys.METHOD_GET_ALL, null, null) ?: return null
         if (!stored.getBoolean(Keys.KEY_ENABLED, true)) return null
         var backAction: () -> Unit = {}
@@ -633,6 +636,8 @@ internal object DesktopAppearancePanel {
         }
         body.addView(modes)
 
+        val nativeSegments = if (native != null) native.segments
+            else runCatching { AppearanceSegmentContract(host.classLoader) }.getOrNull()
         fun segment(choices: List<Theme>, titles: List<String>): AppearanceSegment {
             val change: (Int) -> Unit = { index ->
                 val theme = choices[index]
@@ -642,7 +647,7 @@ internal object DesktopAppearancePanel {
                     save(DesktopAppearance.THEME to theme.ordinal)
                 }
             }
-            runCatching { native.segments?.create(host, titles, change) }.getOrNull()?.let { return it }
+            runCatching { nativeSegments?.create(host, titles, change) }.getOrNull()?.let { return it }
             val row = LinearLayout(host).apply {
                 background = GradientDrawable().apply {
                     cornerRadius = dp(20).toFloat()
@@ -685,11 +690,6 @@ internal object DesktopAppearancePanel {
 
         fun slider(title: String, range: Int, value: Int, key: String, manualColor: Boolean = true,
             controls: LinearLayout = colorControls, change: (Int) -> Unit): ColorSlider {
-            val input = native.seek.newInstance(host) as View
-            input.contentDescription = resources.text(title)
-            input.alpha = .01f
-            native.max.invoke(input, range)
-            native.progress.invoke(input, value)
             val track = AppearanceSpectrum(host, range).apply {
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
                 moveTo(value)
@@ -709,29 +709,58 @@ internal object DesktopAppearancePanel {
                 if (dirty) saveSliderValue(track.position)
                 dirty = false
             }
-            val callback = Proxy.newProxyInstance(native.listenerType.classLoader, arrayOf(native.listenerType)) { proxy, method, args ->
-                when {
-                    method.name == "hashCode" -> System.identityHashCode(proxy)
-                    method.name == "equals" -> proxy === args?.getOrNull(0)
-                    method.name == "toString" -> "CPI appearance slider listener"
-                    method == native.progressCallback && args?.getOrNull(2) != false -> {
-                        val next = (args?.get(1) as Int).coerceIn(0, range)
-                        if (next != track.position) {
-                            if (manualColor && profile.colorSource != ColorSource.MANUAL) {
-                                profile = profile.copy(colorSource = ColorSource.MANUAL)
-                                changedSource = true
-                                updateSourceButtons()
-                            }
-                            change(next)
-                            track.moveTo(next, animate = !dragging || !moved)
-                            if (dragging) dirty = true else saveSliderValue(next)
-                        }
-                        null
-                    }
-                    else -> null
+            fun onProgress(progress: Int) {
+                val next = progress.coerceIn(0, range)
+                if (next == track.position) return
+                if (manualColor && profile.colorSource != ColorSource.MANUAL) {
+                    profile = profile.copy(colorSource = ColorSource.MANUAL)
+                    changedSource = true
+                    updateSourceButtons()
                 }
+                change(next)
+                track.moveTo(next, animate = !dragging || !moved)
+                if (dragging) dirty = true else saveSliderValue(next)
             }
-            native.listener.invoke(input, callback)
+            val nativeInput = native?.let { contract ->
+                runCatching {
+                    val view = contract.seek.newInstance(host) as View
+                    contract.max.invoke(view, range)
+                    contract.progress.invoke(view, value)
+                    val listener = Proxy.newProxyInstance(
+                        contract.listenerType.classLoader, arrayOf(contract.listenerType),
+                    ) { proxy, method, args ->
+                        when {
+                            method.name == "hashCode" -> System.identityHashCode(proxy)
+                            method.name == "equals" -> proxy === args?.getOrNull(0)
+                            method.name == "toString" -> "CPI appearance slider listener"
+                            method == contract.progressCallback -> {
+                                if (args?.getOrNull(2) != false) (args?.getOrNull(1) as? Int)?.let(::onProgress)
+                                null
+                            }
+                            else -> null
+                        }
+                    }
+                    contract.listener.invoke(view, listener)
+                    view
+                }.onFailure {
+                    GlassLogger.limited("DesktopAppearance", "sliderInput") { "Using Android slider input: ${it.message}" }
+                }.getOrNull()
+            }
+            val input = nativeInput ?: SeekBar(host).apply {
+                max = range
+                progress = value
+                setPaddingRelative(dp(12), 0, dp(12), 0)
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
+                        if (fromUser) onProgress(progress)
+                    }
+
+                    override fun onStartTrackingTouch(seekBar: SeekBar) = Unit
+                    override fun onStopTrackingTouch(seekBar: SeekBar) = Unit
+                })
+            }
+            input.contentDescription = resources.text(title)
+            input.alpha = .01f
             input.setOnTouchListener { _, event ->
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
@@ -755,15 +784,20 @@ internal object DesktopAppearancePanel {
             val holder = FrameLayout(host).also(horizontalControls::add)
             holder.addView(input, FrameLayout.LayoutParams(-1, -1))
             holder.addView(track, FrameLayout.LayoutParams(-1, -1))
-            holder.addOnLayoutChangeListener { _, l, _, r, _, oldL, _, oldR, _ ->
-                if (r - l != oldR - oldL) input.doOnLayout {
-                    val start = runCatching { (native.start?.invoke(input) as? Number)?.toFloat() }.getOrNull()
-                    val length = runCatching { (native.length?.invoke(input) as? Number)?.toFloat() }.getOrNull()
-                    if (start != null && length != null) track.setInputBounds(start, length)
+            if (nativeInput != null && native != null) {
+                holder.addOnLayoutChangeListener { _, l, _, r, _, oldL, _, oldR, _ ->
+                    if (r - l != oldR - oldL) input.doOnLayout {
+                        val start = runCatching { (native.start?.invoke(input) as? Number)?.toFloat() }.getOrNull()
+                        val length = runCatching { (native.length?.invoke(input) as? Number)?.toFloat() }.getOrNull()
+                        if (start != null && length != null) track.setInputBounds(start, length)
+                    }
                 }
             }
             controls.addView(holder, LinearLayout.LayoutParams(-1, dp(36)))
-            return ColorSlider(input, track)
+            return ColorSlider(track) { next ->
+                if (nativeInput != null) native?.progress?.invoke(nativeInput, next)
+                else (input as SeekBar).progress = next
+            }
         }
         lateinit var saturation: ColorSlider
         lateinit var transparency: ColorSlider
@@ -844,8 +878,8 @@ internal object DesktopAppearancePanel {
         fun showColor(hueValue: Int, saturationValue: Int) {
             hue.track.moveTo(hueValue, animate = true)
             saturation.track.moveTo(saturationValue, animate = true)
-            native.progress.invoke(hue.input, hueValue)
-            native.progress.invoke(saturation.input, saturationValue)
+            hue.setProgress(hueValue)
+            saturation.setProgress(saturationValue)
         }
         fun selectColorSource(source: ColorSource, tone: IconPalette.WallpaperTone?) {
             val selectedHue = tone?.hue ?: profile.hue
@@ -1210,5 +1244,5 @@ internal object DesktopAppearancePanel {
     }
 
     private data class Choice(val group: LinearLayout, val caption: TextView, val sample: AppearanceSample)
-    private data class ColorSlider(val input: View, val track: AppearanceSpectrum)
+    private data class ColorSlider(val track: AppearanceSpectrum, val setProgress: (Int) -> Unit)
 }

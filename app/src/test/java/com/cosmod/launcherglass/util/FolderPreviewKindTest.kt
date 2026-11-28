@@ -14,4 +14,10 @@ class FolderPreviewKindTest {
         assertEquals(FolderPreviewKind.LARGE,FolderPreviewKind.classify("com.android.launcher3.folder.FolderIcon",2,2))
     }
     @Test fun doesNotMistakeAppIconsForFolders(){assertNull(FolderPreviewKind.classify("com.android.launcher3.BubbleTextView",2,2))}
+
+    @Test fun keepsReferenceCornerProportionsAtDifferentSizes(){
+        assertEquals(23.5f,FolderPreviewKind.STANDARD.cornerRadius(97.5f,97.5f),.001f)
+        assertEquals(47f,FolderPreviewKind.STRETCHED.cornerRadius(195f,456f),.001f)
+        assertEquals(35f,FolderPreviewKind.LARGE.cornerRadius(228f,232.5f),.001f)
+    }
 }
