@@ -73,12 +73,15 @@ internal class Ba31kGenieMotion {
         closeBlend += (destination - closeBlend) * (1 - exp(-dt / .045))
 
         val fraction = 1 - minimized
-        val openEnvelope = ease(fraction / .22) * ease(minimized / .68)
+        val openingTail = .20 * ease(minimized / .12) * ease((fraction - .50) / .35)
+        val openEnvelope = ease(fraction / .22) * (ease(minimized / .68) + openingTail)
         val closeEnvelope = ease(fraction / .19) * ease((.80 - fraction) / .51)
         val envelope = openEnvelope + (closeEnvelope - openEnvelope) * closeBlend
         // The dock-side edge stays planted as the window unfolds above it.
-        val pitch = tilt * row * (if (row < 0) .28 else .37)
-        val elastic = (strength * .24 * (bottom.position - top.position)).coerceIn(-.24, .24)
+        val openingPitch = if (row < 0) .20 else .31
+        val closingPitch = if (row < 0) .13 else .27
+        val pitch = tilt * row * (openingPitch + (closingPitch - openingPitch) * closeBlend)
+        val elastic = (strength * .18 * (bottom.position - top.position)).coerceIn(-.18, .18)
         val taper = ((pitch + elastic) * envelope).coerceIn(-.58, .58)
         if (abs(taper) < .0002) return null
 

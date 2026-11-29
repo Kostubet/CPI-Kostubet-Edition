@@ -42,7 +42,7 @@ class Ba31kGenieMotionTest {
         val earlyRatio = early.topWidth / early.bottomWidth
         val lateRatio = late.topWidth / late.bottomWidth
         assertTrue("Unexpected opening taper: $earlyRatio",earlyRatio in .90f.. .97f)
-        assertTrue(lateRatio > earlyRatio + .035f)
+        assertTrue(lateRatio > earlyRatio + .02f)
         val matrix = FloatArray(16)
         early.writeMatrix(matrix, 80f, 145f, 480f, 960f)
         assertTrue(matrix.all(Float::isFinite))
@@ -99,16 +99,17 @@ class Ba31kGenieMotionTest {
     }
 
     @Test fun tiltAnchorsTheEdgeNearestTheIconAndMirrorsAcrossColumns() {
-        fun pose(iconLeft: Double) = checkNotNull(Ba31kGenieMotion().sample(
-            .38, iconLeft, .15, -.7, 0.0, .24, .88, 1.0, true, 1L, tilt = 1.0,
+        fun pose(iconLeft: Double, row: Double) = checkNotNull(Ba31kGenieMotion().sample(
+            .38, iconLeft, .15, row, 0.0, .24, .88, 1.0, true, 1L, tilt = 1.0,
         ))
-        val left = pose(.07)
-        val right = pose(.78)
+        val left = pose(.07, -.7)
+        val right = pose(.78, -.7)
         assertEquals(left.topWidth, right.topWidth, .0001f)
         assertEquals(1f, left.topCenter + right.topCenter, .0001f)
         assertEquals(left.bottomCenter - left.bottomWidth / 2, left.topCenter - left.topWidth / 2, .0001f)
         assertEquals(right.bottomCenter + right.bottomWidth / 2, right.topCenter + right.topWidth / 2, .0001f)
         assertTrue(left.bottomWidth - left.topWidth > .12f)
+        assertTrue(pose(.07, .7).bottomWidth < 1f - (left.bottomWidth - left.topWidth))
         assertNull(Ba31kGenieMotion().sample(.38, .78, .15, 0.0, 0.0, .24, .88, 1.0, true, 1L, tilt = 1.0))
     }
 
