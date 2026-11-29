@@ -36,12 +36,7 @@ internal class GenieIconProjection {
         // When the window and icon are on different native paths, preserve the icon's
         // center and express the same deformation in the icon's own crop.
         val deformation = window.deformation ?: return false
-        val weight = window.weight
-        return center(AppWindowDeformation(
-            deformation.topOffset * weight, deformation.bottomOffset * weight,
-            1f + (deformation.topWidth - 1f) * weight, 1f + (deformation.bottomWidth - 1f) * weight,
-            deformation.topCenter * weight, deformation.bottomCenter * weight,
-        ), crop)
+        return center(deformation.scaled(window.weight), crop)
     }
 
     fun asMatrix() = Matrix().apply {

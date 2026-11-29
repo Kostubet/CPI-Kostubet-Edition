@@ -7,6 +7,7 @@ import android.graphics.RectF
 import android.view.SurfaceControl
 import android.view.View
 import com.cosmod.launcherglass.util.AppGenieTrajectory
+import com.cosmod.launcherglass.util.Ba31kGenieMotion
 import com.cosmod.launcherglass.util.GlassLogger
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
@@ -22,7 +23,7 @@ internal object AppGenieTransition {
     private data class Source(val x: Float, val y: Float, val width: Float)
     private data class Frame(
         val native: Matrix, val crop: Rect, val screen: RectF, val leash: SurfaceControl, val transaction: Any,
-        val record: Any?, val minimized: Double, val iconLeft: Double,
+        val record: Any?, val openFraction: Double, val iconLeft: Double,
         val iconWidth: Double, val row: Double,
         val opening: Boolean, val time: Long,
         val droplet: Float, val swipe: Boolean,
@@ -210,11 +211,10 @@ internal object AppGenieTransition {
                         if (config.backdrop) {
                             Ba31kTransitionBackdrop.publish(progress.toDouble(),opening,time)
                         }
-                        val droplet = com.cosmod.launcherglass.util.Ba31kGenieMotion
-                            .droplet(progress.toDouble(), opening, config.droplet)
+                        val droplet = Ba31kGenieMotion.droplet(progress.toDouble(), opening, config.droplet)
                         if (!config.projectsWindow && droplet == 0f) return
                         frame.set(Frame(matrix.get(p.thisObject) as Matrix, crop.get(p.thisObject) as Rect,
-                            RectF(rect), primary, p.args[3], p.args[4], 1.0 - progress, (fromX + 1.0 - iconWidth) * .5,
+                            RectF(rect), primary, p.args[3], p.args[4], progress.toDouble(), (fromX + 1.0 - iconWidth) * .5,
                             iconWidth.toDouble(), fromY.toDouble(), opening, time, droplet, swipe, config))
                     } catch (error: Throwable) {
                         GlassLogger.limited("AppGenieTransition", "frame") { "Native transition retained: $error" }
@@ -243,7 +243,7 @@ internal object AppGenieTransition {
                         current.radiusTarget = p.thisObject
                         // The record survives changes to the underlying app surface on fast reversals.
                         val owner = current.record ?: leash
-                        val pose = Ba31kAppTransitions.deformation(owner, current.config, 1 - current.minimized,
+                        val pose = Ba31kAppTransitions.deformation(owner, current.config, current.openFraction,
                             current.iconLeft, current.iconWidth, current.row, current.opening, current.swipe, current.time)
                         val bounds = current.crop
                         val out = scratch.get()!!
@@ -266,14 +266,13 @@ internal object AppGenieTransition {
                                 current.replayMatrix = perspective.copyOf()
                             }
                         }
-                        val fraction = 1 - current.minimized
-                        val overlap = if (usesProjectedIcon()) {
-                            val weight = 1 - com.cosmod.launcherglass.util.Ba31kGenieMotion.ease((fraction - .57) / .24)
-                            val iconPerspective = perspective?.takeIf { weight > 0 }?.let { matrix ->
-                                FloatArray(16) { i -> identity[i] + (matrix[i] - identity[i]) * weight.toFloat() }
+                        val weight = (1 - Ba31kGenieMotion.ease((current.openFraction - .24) / .26)).toFloat()
+                        val overlap = if (pose != null && perspective != null && weight > 0f && usesProjectedIcon()) {
+                            val iconPerspective = FloatArray(16).also {
+                                pose.scaled(weight).writeMatrix(it, left, top, width, height)
                             }
-                            val appMatrix = iconPerspective?.let { FloatArray(9).also(current.native::getValues) }
-                            GenieTransitionLayers.SharedProjection(iconPerspective, appMatrix, pose, weight.toFloat())
+                            val appMatrix = FloatArray(9).also(current.native::getValues)
+                            GenieTransitionLayers.SharedProjection(iconPerspective, appMatrix, pose, weight)
                         } else null
 
                         transitionLayers.stageWindow(current.transaction, current.screen, current.time, overlap)

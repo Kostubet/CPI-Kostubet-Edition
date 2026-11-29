@@ -4,6 +4,12 @@ internal data class AppWindowDeformation(
     val topOffset: Float, val bottomOffset: Float, val topWidth: Float, val bottomWidth: Float,
     val topCenter: Float, val bottomCenter: Float
 ) {
+    fun scaled(weight: Float) = AppWindowDeformation(
+        topOffset * weight, bottomOffset * weight,
+        1f + (topWidth - 1f) * weight, 1f + (bottomWidth - 1f) * weight,
+        .5f + (topCenter - .5f) * weight, .5f + (bottomCenter - .5f) * weight,
+    )
+
     fun writeMatrix(out: FloatArray, left: Float, top: Float, width: Float, height: Float) {
         val topFactor = 1f / topWidth
         val bottomFactor = 1f / bottomWidth
