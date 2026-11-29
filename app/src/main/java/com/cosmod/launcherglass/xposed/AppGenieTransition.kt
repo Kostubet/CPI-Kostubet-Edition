@@ -7,10 +7,12 @@ import android.graphics.RectF
 import android.view.SurfaceControl
 import android.view.View
 import com.cosmod.launcherglass.util.AppGenieTrajectory
+import com.cosmod.launcherglass.util.Ba31kGenieMotion
 import com.cosmod.launcherglass.util.GlassLogger
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
+import java.lang.reflect.Modifier
 import java.util.Collections
 import java.util.WeakHashMap
 import kotlin.math.min
@@ -19,10 +21,10 @@ import kotlin.math.min
 internal object AppGenieTransition {
     private var attempted = false
     private var installed = false
-    private data class Source(val x: Float, val y: Float, val width: Float)
     private data class Frame(
-        val native: Matrix, val crop: Rect, val screen: RectF, val leash: SurfaceControl, val transaction: Any,
-        val record: Any?, val minimized: Double, val iconLeft: Double,
+        val native: Matrix, val crop: Rect, val screen: RectF, val nativeScreen: RectF,
+        val leash: SurfaceControl, val transaction: Any,
+        val record: Any?, val openFraction: Double, val iconLeft: Double,
         val iconWidth: Double, val row: Double,
         val opening: Boolean, val time: Long,
         val droplet: Float, val swipe: Boolean,
@@ -31,8 +33,8 @@ internal object AppGenieTransition {
     )
     private val warped = Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap<SurfaceControl, Boolean>()))
     private val frame = ThreadLocal<Frame>()
-    private val pendingSource = ThreadLocal<Source>()
-    private val sources = Collections.synchronizedMap(WeakHashMap<Any, Source>())
+    private val pendingSource = ThreadLocal<RectF>()
+    private val sources = Collections.synchronizedMap(WeakHashMap<Any, RectF>())
     private val paths = Collections.synchronizedMap(WeakHashMap<Any, AppGenieTrajectory>())
     private val widgetTransition = ThreadLocal<Boolean>()
     private val ba31kIconBounds = ThreadLocal<RectF>()
@@ -111,6 +113,10 @@ internal object AppGenieTransition {
             val transitionLayers = GenieTransitionLayers(setPerspective, identity)
             layers = transitionLayers
             installFrameScope(loader, hooks)
+            val getIconBounds = runCatching {
+                loader.loadClass("com.android.launcher3.BubbleTextView")
+                    .getDeclaredMethod("getIconBounds", Rect::class.java).apply { isAccessible = true }
+            }.getOrNull()
             for(pipeline in GenieLauncherContract.pipelines(loader,params))hooks+=XposedBridge.hookMethod(pipeline,object:XC_MethodHook(){
                 override fun beforeHookedMethod(p:MethodHookParam){transitionLayers.beginFrame()}
                 override fun afterHookedMethod(p:MethodHookParam){transitionLayers.endFrame()}
@@ -130,19 +136,33 @@ internal object AppGenieTransition {
                             val view = p.args[viewIndex] as? View
                             val widget = widgetTransition.get() == true || PhotoWidgetMaterial.transitionHost(view) != null
                             widgetTransition.set(widget)
-                            if (widget) pendingSource.remove()
+                            pendingSource.remove()
                             if (widget || !active() || view == null || !view.isAttachedToWindow ||
                                 view.width <= 0 || view.height <= 0) return
+                            val drawnBounds = Rect()
+                            if (getIconBounds?.declaringClass?.isInstance(view) == true) {
+                                runCatching { getIconBounds.invoke(view, drawnBounds) }
+                            }
                             val location = IntArray(2)
                             view.getLocationOnScreen(location)
-                            pendingSource.set(Source(location[0] + view.width * .5f,
-                                location[1] + view.height * .5f, view.width.toFloat()))
+                            val rect = if (drawnBounds.isEmpty) RectF(
+                                location[0].toFloat(), location[1].toFloat(),
+                                location[0] + view.width.toFloat(), location[1] + view.height.toFloat(),
+                            ) else RectF(drawnBounds).apply {
+                                val matrix = Matrix()
+                                view.transformMatrixToGlobal(matrix)
+                                matrix.mapRect(this)
+                                val globalOrigin = floatArrayOf(0f, 0f)
+                                matrix.mapPoints(globalOrigin)
+                                offset(location[0] - globalOrigin[0], location[1] - globalOrigin[1])
+                            }
+                            if (!rect.isEmpty) pendingSource.set(rect)
                         }
 
                         override fun afterHookedMethod(p: MethodHookParam) {
                             val widget = p.getObjectExtra("cpiPreviousWidget") as? Boolean
                             if (widget == null) widgetTransition.remove() else widgetTransition.set(widget)
-                            val source = p.getObjectExtra("cpiPreviousSource") as? Source
+                            val source = p.getObjectExtra("cpiPreviousSource") as? RectF
                             if (source == null) pendingSource.remove() else pendingSource.set(source)
                         }
                     })
@@ -189,32 +209,46 @@ internal object AppGenieTransition {
                         val primary = targetLeash.get(selected) as? SurfaceControl ?: return
                         if (!primary.isValid) return
                         val bounds = fullBounds.invoke(p.thisObject) as Rect
-                        val rect = p.args[5] as RectF
-                        if (bounds.isEmpty || rect.isEmpty || bounds.width() >= bounds.height()) return
+                        val native = p.args[5] as RectF
+                        if (bounds.isEmpty || native.isEmpty || bounds.width() >= bounds.height()) return
                         val anchor = (anchorHeight.getFloat(parameters) / bounds.height())
                             .takeIf { it in 0.015f..(if (widget) .65f else .30f) } ?: .065f
-                        val ratio = rect.height() / bounds.height()
-                        val progress = ((ratio - anchor) / (1f - anchor)).coerceIn(0f, 1f)
+                        val ratio = native.height() / bounds.height()
+                        if (!ratio.isFinite()) return
+                        val captured = ba31kIconBounds.get() ?: pendingSource.get()
+                        val icon = captured?.takeIf { isIconBounds(it, bounds) }
+                            ?: sources[p.thisObject]?.takeIf { isIconBounds(it, bounds) }
+                            ?: native.takeIf { ratio < .17f && isIconBounds(it, bounds) }?.let(::RectF)
+                        if (icon != null) sources[p.thisObject] = icon
+                        val iconHeight = icon?.let { it.height() / bounds.height() } ?: anchor
+                        val progress = ((ratio - iconHeight) / (1f - iconHeight)).coerceIn(0f, 1f)
                         val remaining = (1f - ratio).coerceAtLeast(.2f)
-                        val source = ba31kIconBounds.get()
-                            ?.let { Source(it.centerX(),it.centerY(),it.width()) }
-                            ?: sources[p.thisObject]
-                        val fromX = 2f * ((source?.x ?: rect.centerX()) - bounds.exactCenterX()) /
-                            (bounds.width() * if (source == null) remaining else 1f)
-                        val fromY = 2f * ((source?.y ?: rect.centerY()) - bounds.exactCenterY()) /
-                            (bounds.height() * if (source == null) remaining else 1f)
-                        if (!ratio.isFinite() || !fromX.isFinite() || !fromY.isFinite()) return
-                        val iconWidth = (source?.width ?: anchor * bounds.height()) / bounds.width()
+                        val fromX = 2f * ((icon?.centerX() ?: native.centerX()) - bounds.exactCenterX()) /
+                            (bounds.width() * if (icon == null) remaining else 1f)
+                        val fromY = 2f * ((icon?.centerY() ?: native.centerY()) - bounds.exactCenterY()) /
+                            (bounds.height() * if (icon == null) remaining else 1f)
+                        if (!fromX.isFinite() || !fromY.isFinite()) return
+                        val iconWidth = (icon?.width() ?: anchor * bounds.height()) / bounds.width()
                         val swipe = name == "SWIPE_TO_HOME" || name == "SWIPE_TO_CLIENT_HOME"
                         val time=System.nanoTime()
                         if (config.backdrop) {
                             Ba31kTransitionBackdrop.publish(progress.toDouble(),opening,time)
                         }
-                        val droplet = com.cosmod.launcherglass.util.Ba31kGenieMotion
-                            .droplet(progress.toDouble(), opening, config.droplet)
-                        if (!config.projectsWindow && droplet == 0f) return
+                        val droplet = Ba31kGenieMotion.droplet(progress.toDouble(), opening, config.droplet)
+                        val adjusted = if (config.trajectory && icon != null) {
+                            val path = synchronized(paths) { paths.getOrPut(p.thisObject, ::AppGenieTrajectory) }
+                            fitFrame(path, native, icon, bounds, opening)
+                        } else null
+                        if (!config.projectsWindow && droplet == 0f && adjusted == null) return
+                        if (adjusted != null) {
+                            p.args[5] = adjusted
+                            GlassLogger.limited("AppGenieTransition", "trajectory", 2000) {
+                                "Reference trajectory active, opening=$opening"
+                            }
+                        }
                         frame.set(Frame(matrix.get(p.thisObject) as Matrix, crop.get(p.thisObject) as Rect,
-                            RectF(rect), primary, p.args[3], p.args[4], 1.0 - progress, (fromX + 1.0 - iconWidth) * .5,
+                            adjusted ?: RectF(native), RectF(native), primary, p.args[3], p.args[4],
+                            progress.toDouble(), (fromX + 1.0 - iconWidth) * .5,
                             iconWidth.toDouble(), fromY.toDouble(), opening, time, droplet, swipe, config))
                     } catch (error: Throwable) {
                         GlassLogger.limited("AppGenieTransition", "frame") { "Native transition retained: $error" }
@@ -243,7 +277,7 @@ internal object AppGenieTransition {
                         current.radiusTarget = p.thisObject
                         // The record survives changes to the underlying app surface on fast reversals.
                         val owner = current.record ?: leash
-                        val pose = Ba31kAppTransitions.deformation(owner, current.config, 1 - current.minimized,
+                        val pose = Ba31kAppTransitions.deformation(owner, current.config, current.openFraction,
                             current.iconLeft, current.iconWidth, current.row, current.opening, current.swipe, current.time)
                         val bounds = current.crop
                         val out = scratch.get()!!
@@ -266,17 +300,17 @@ internal object AppGenieTransition {
                                 current.replayMatrix = perspective.copyOf()
                             }
                         }
-                        val fraction = 1 - current.minimized
-                        val overlap = if (usesProjectedIcon()) {
-                            val weight = 1 - com.cosmod.launcherglass.util.Ba31kGenieMotion.ease((fraction - .57) / .24)
-                            val iconPerspective = perspective?.takeIf { weight > 0 }?.let { matrix ->
-                                FloatArray(16) { i -> identity[i] + (matrix[i] - identity[i]) * weight.toFloat() }
+                        val weight = (1 - Ba31kGenieMotion.ease((current.openFraction - .24) / .26)).toFloat()
+                        val overlap = if (pose != null && perspective != null && weight > 0f && usesProjectedIcon()) {
+                            val iconPerspective = FloatArray(16).also {
+                                pose.scaled(weight).writeMatrix(it, left, top, width, height)
                             }
-                            val appMatrix = iconPerspective?.let { FloatArray(9).also(current.native::getValues) }
-                            GenieTransitionLayers.SharedProjection(iconPerspective, appMatrix, pose, weight.toFloat())
+                            val appMatrix = FloatArray(9).also(current.native::getValues)
+                            GenieTransitionLayers.SharedProjection(iconPerspective, appMatrix, pose, weight)
                         } else null
 
-                        transitionLayers.stageWindow(current.transaction, current.screen, current.time, overlap)
+                        transitionLayers.stageWindow(current.transaction, current.screen,
+                            current.nativeScreen, current.openFraction, current.time, overlap)
                         if (perspective != null) Ba31kAppTransitions.recordFrame(current.opening)
                     } catch (error: Throwable) {
                         GlassLogger.limited("AppGenieTransition", "matrix") { "Native matrix retained: $error" }
@@ -285,7 +319,9 @@ internal object AppGenieTransition {
             })
             transitionLayers.installIcon(loader, params, contract.surface, hooks,
                 active = {
-                    PrefsHelper.enabled && usesProjectedIcon() && widgetTransition.get() != true
+                    val config = Ba31kAppTransitions.config
+                    PrefsHelper.enabled && config != null && (usesProjectedIcon() || config.trajectory) &&
+                        ValueAnimator.areAnimatorsEnabled() && widgetTransition.get() != true
                 })
             transitionLayers.installReplay(loader, record, hooks, active = { PrefsHelper.enabled && active() }) { owner ->
                 frame.get()?.takeIf { it.record === owner }?.let { current ->
@@ -312,15 +348,18 @@ internal object AppGenieTransition {
             if(!opening && !owner.name.contains("startAppCloseWindowAnim"))continue
             val widget = owner.declaredFields.singleOrNull {
                 it.name == "\$isWidget" && it.type == Boolean::class.javaPrimitiveType
-            }?.apply { isAccessible = true } ?: continue
+            }?.apply { isAccessible = true }
             val iconRect = owner.declaredFields.firstOrNull {
                 it.name in setOf("\$iconRect","\$iconRectF") && it.type == RectF::class.java
             }?.apply { isAccessible = true }
-            val fullRect = owner.declaredFields.firstOrNull {
-                it.name == "\$screenRectF" && it.type == RectF::class.java
-            }?.apply { isAccessible = true }
+            val capturedRects = if (iconRect == null) owner.declaredFields.filter {
+                !Modifier.isStatic(it.modifiers) && (it.type == RectF::class.java || it.type == Rect::class.java)
+            }.onEach { it.isAccessible = true } else emptyList()
+            if (widget == null && iconRect == null && capturedRects.isEmpty()) continue
             val update = owner.declaredMethods.singleOrNull {
-                it.name == "onUpdate" && it.parameterTypes.firstOrNull() == RectF::class.java
+                val args = it.parameterTypes
+                it.name == "onUpdate" && it.returnType == Void.TYPE && args.size == 6 &&
+                    args[0] == RectF::class.java && args.drop(1).all { type -> type == Float::class.javaPrimitiveType }
             } ?: continue
             hooks += XposedBridge.hookMethod(update, object : XC_MethodHook() {
                 override fun beforeHookedMethod(p: MethodHookParam) {
@@ -330,37 +369,30 @@ internal object AppGenieTransition {
                     }
                     p.setObjectExtra("cpiPreviousWidget", widgetTransition.get())
                     p.setObjectExtra("cpiPreviousDirection", animationDirection.get())
-                    widgetTransition.set(widget.getBoolean(p.thisObject))
+                    val isWidget = widgetTransition.get() == true || widget?.getBoolean(p.thisObject) == true
+                    widgetTransition.set(isWidget)
                     animationDirection.set(opening)
                     val config = Ba31kAppTransitions.config
                     if (config != null) {
                         p.setObjectExtra("cpiBa31kIconScope",true)
                         p.setObjectExtra("cpiBa31kPreviousIcon",ba31kIconBounds.get())
-                        val icon = (iconRect?.get(p.thisObject) as? RectF)?.takeUnless { it.isEmpty }
-                        if (icon == null) ba31kIconBounds.remove() else ba31kIconBounds.set(icon)
-                    }
-                    if (PrefsHelper.enabled && config?.trajectory == true &&
-                        (if (opening) config.opening else config.closing) &&
-                        widget.getBoolean(p.thisObject) == false && ValueAnimator.areAnimatorsEnabled()) {
                         val current = p.args[0] as? RectF
-                        val icon = iconRect?.get(p.thisObject) as? RectF
-                        val full = fullRect?.get(p.thisObject) as? RectF
-                        if (current != null && icon != null && full != null && !icon.isEmpty &&
-                            !full.isEmpty && full.height() > icon.height() &&
-                            NativeIconAccess.field(p.thisObject, "\$needsRotation") != true) {
-                            val progress = (current.height() - icon.height()) / (full.height() - icon.height())
-                            val path = synchronized(paths) { paths.getOrPut(p.thisObject) { AppGenieTrajectory() } }
-                            path.sample(progress, opening)?.let { sample ->
-                                val x = icon.centerX() + (full.centerX() - icon.centerX()) * sample.x
-                                val y = icon.centerY() + (full.centerY() - icon.centerY()) * sample.y
-                                // Native callbacks retain this rectangle in delayed icon/window updaters.
-                                // Never mutate and restore the spring's shared rectangle after onUpdate.
-                                p.args[0]=RectF(current).apply {
-                                    offset((x-current.centerX())*sample.blend,(y-current.centerY())*sample.blend)
+                        val icon = (iconRect?.get(p.thisObject) as? RectF)?.takeUnless { it.isEmpty }
+                            ?: if (current == null) null else capturedRects.mapNotNull { field ->
+                                when (val value = field.get(p.thisObject)) {
+                                    is RectF -> value
+                                    is Rect -> RectF(value)
+                                    else -> null
                                 }
-                                GlassLogger.limited("AppGenieTransition","trajectory",2000){"Native trajectory active, opening=$opening, progress=$progress"}
-                            }
-                        }
+                            }.filter {
+                                val aspect = it.width() / it.height()
+                                val margin = current.width() * .65f
+                                !it.isEmpty && aspect in .65f..1.5f && it !== current &&
+                                    it.width() <= current.width() * 1.08f && it.height() <= current.height() * 1.08f &&
+                                    it.centerX() in (current.left - margin)..(current.right + margin) &&
+                                    it.centerY() in (current.top - margin)..(current.bottom + margin)
+                            }.minByOrNull { it.width() * it.height() }
+                        if (icon == null) ba31kIconBounds.remove() else ba31kIconBounds.set(icon)
                     }
                 }
 
@@ -375,6 +407,28 @@ internal object AppGenieTransition {
                 }
             })
         }
+    }
+
+    private fun isIconBounds(icon: RectF, full: Rect): Boolean =
+        icon.width() / full.width() in .015f.. .50f &&
+            icon.height() / full.height() in .01f.. .30f &&
+            icon.width() / icon.height() in .55f..1.65f &&
+            icon.centerX() in full.left.toFloat()..full.right.toFloat() &&
+            icon.centerY() in full.top.toFloat()..full.bottom.toFloat()
+
+    private fun fitFrame(path: AppGenieTrajectory, native: RectF, icon: RectF, full: Rect,
+                         opening: Boolean): RectF? {
+        fun normalize(rect: RectF) = AppGenieTrajectory.Frame(
+            (rect.centerX() - full.left) / full.width(),
+            (rect.centerY() - full.top) / full.height(),
+            rect.width() / full.width(), rect.height() / full.height(),
+        )
+        val fitted = path.fit(normalize(native), normalize(icon), opening) ?: return null
+        val x = full.left + fitted.x * full.width()
+        val y = full.top + fitted.y * full.height()
+        val halfWidth = fitted.width * full.width() / 2f
+        val halfHeight = native.height() / 2f
+        return RectF(x - halfWidth, y - halfHeight, x + halfWidth, y + halfHeight)
     }
 
     private fun installDroplet(builder: Class<*>, hooks: MutableList<XC_MethodHook.Unhook>) {

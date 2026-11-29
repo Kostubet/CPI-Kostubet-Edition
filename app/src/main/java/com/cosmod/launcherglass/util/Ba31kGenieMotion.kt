@@ -8,17 +8,18 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Row-spring model from ba31k's v1.5.2 GenieEngine. The three vertices in each row
- * share a response, so one spring per row describes their horizontal motion.
- * ColorOS projects the outer vertices through its window transaction matrix.
+ * ColorOS supplies the window crop and its path. Project the outer rows of the
+ * Genie spring model onto that crop, with an independent perspective envelope.
  */
 internal class Ba31kGenieMotion {
     private val bounds = Spring()
-    private val rows = Array(3) { Spring() }
+    private val top = Spring()
+    private val bottom = Spring()
     private var lastTime = Long.MIN_VALUE
     private var nominalDirection = 0.0
     private var destination = 0.0
     private var furthest = 0.0
+    private var closeBlend = 0.0
 
     @Synchronized
     fun sample(openFraction: Double, iconLeft: Double, iconWidth: Double, iconRow: Double,
@@ -48,10 +49,12 @@ internal class Ba31kGenieMotion {
         if (fresh) {
             val start = if (abs(minimized - destination) < .002) destination else 1 - destination
             bounds.reset(start)
-            for (spring in rows) {
-                spring.reset(start)
-                spring.velocity = (destination - start) * (initialVelocity - 1) / response
-            }
+            top.reset(start)
+            bottom.reset(start)
+            val velocity = (destination - start) * (initialVelocity - 1) / response
+            top.velocity = velocity
+            bottom.velocity = velocity
+            closeBlend = destination
         }
 
         val dt = if (fresh) 1.0 / 120 else elapsed.coerceAtMost(.05)
@@ -61,40 +64,39 @@ internal class Ba31kGenieMotion {
         val step = followCrop(minimized, direction, response, damping, dt, fresh)
         bounds.advance(destination, response, damping, step)
         if (cropTrails) bounds.position = minimized
-        val y = iconRow.coerceIn(-1.0, 1.0)
-        val bias = if (y < 0) .75 * y else y
-        rows.forEachIndexed { index, spring ->
-            val row = index * .5
-            val weight = if (bias >= 0) sqrt(row) else 1 - sqrt(1 - row)
-            val ratio = 1 + .5 * direction * bias * (1 - 2 * weight)
-            spring.advance(destination, response * ratio, damping, step)
-        }
+        val row = iconRow.coerceIn(-1.0, 1.0)
+        val bias = if (row < 0) .75 * row else row
+        val rowDelay = .5 * direction * bias
+        top.advance(destination, response * (1 + rowDelay), damping, step)
+        bottom.advance(destination, response * (1 - rowDelay), damping, step)
+        // The interpolated profile follows a reversed gesture without a jump.
+        closeBlend += (destination - closeBlend) * (1 - exp(-dt / .045))
 
-        val openFractionNow = 1 - minimized
-        val handoff = ease(minimized / .12) * ease(openFractionNow / .13)
-        if (handoff == 0.0) return null
-        val gain = strength * (1.10 - .46 * ease((openFractionNow - .34) / .55)) * handoff
-        val tiltEnvelope = tilt * handoff * (4 * minimized * openFractionNow)
-        val horizontalTilt = (2 * iconLeft + iconWidth - 1).coerceIn(-1.0, 1.0) * .080 * tiltEnvelope
-        val verticalTilt = -y * .061 * tiltEnvelope
-        // The stock transaction supplies the crop scale. Subtract the uniformly moving
-        // grid so only the shape and offset from the row springs are applied to it.
-        val b = bounds.position.coerceIn(0.0, 1.0)
-        val minScale = (iconWidth / .4).coerceIn(.05, .95)
-        val counterScale = (1 - b + minScale * b) / (1 - b + .4 * minScale * b)
-        val anchor = (iconLeft.coerceIn(0.0, 1.0) - .5) * .6
-        val center = rows[1].position
-        val top = rows[0].position
-        val bottom = rows[2].position
-        val topInset = (gain * .3 * counterScale * (top - b) + verticalTilt).coerceIn(-.18, .18)
-        val bottomInset = (gain * .3 * counterScale * (bottom - b) - verticalTilt).coerceIn(-.18, .18)
-        val centerShift = (center - b) * anchor
-        val topShift = (gain * (centerShift + counterScale * (top - center) * anchor) + horizontalTilt).coerceIn(-.24, .24)
-        val bottomShift = (gain * (centerShift + counterScale * (bottom - center) * anchor) - horizontalTilt).coerceIn(-.24, .24)
-        if (maxOf(abs(topInset), abs(bottomInset), abs(topShift), abs(bottomShift)) < .0002) return null
-        return AppWindowDeformation(topInset.toFloat(), -bottomInset.toFloat(),
-            (1 - 2 * topInset).toFloat(), (1 - 2 * bottomInset).toFloat(),
-            (.5 + topShift).toFloat(), (.5 + bottomShift).toFloat())
+        val fraction = 1 - minimized
+        val openingTail = .20 * ease(minimized / .12) * ease((fraction - .50) / .35)
+        val openEnvelope = ease(fraction / .22) * (ease(minimized / .68) + openingTail)
+        val dock = AppGenieTrajectory.dockInfluence(row.toFloat()).toDouble()
+        val closeEnvelope = ease(fraction / .19) * ease((.80 + .15 * dock - fraction) / (.51 + .14 * dock))
+        val envelope = openEnvelope + (closeEnvelope - openEnvelope) * closeBlend
+        // The dock-side edge stays planted as the window unfolds above it.
+        val openingPitch = if (row < 0) .19 else .27
+        val closingPitch = if (row < 0) .13 else .24 + .08 * dock
+        // Preserve the saved slider range while keeping high values close to the reference.
+        val extraTilt = (tilt - 1).coerceAtLeast(0.0)
+        val tiltGain = tilt.coerceIn(0.0, 1.0) + .22 * extraTilt / (1 + extraTilt)
+        val pitch = tiltGain * row * (openingPitch + (closingPitch - openingPitch) * closeBlend)
+        val elastic = (strength * .14 * (bottom.position - top.position)).coerceIn(-.18, .18)
+        val taper = ((pitch + elastic) * envelope).coerceIn(-.45, .45)
+        if (abs(taper) < .0002) return null
+
+        // Keep the side closest to the icon on the native path. Near the
+        // center column, distribute the narrowing across both edges.
+        val pivotX = ((iconLeft + iconWidth * .5 - .5) / .35 + .5).coerceIn(0.0, 1.0)
+        val topWidth = 1 + taper.coerceAtMost(0.0)
+        val bottomWidth = 1 - taper.coerceAtLeast(0.0)
+        return AppWindowDeformation(0f, 0f, topWidth.toFloat(), bottomWidth.toFloat(),
+            (pivotX + (.5 - pivotX) * topWidth).toFloat(),
+            (pivotX + (.5 - pivotX) * bottomWidth).toFloat())
     }
 
     private fun followCrop(measured: Double, direction: Double, response: Double, damping: Double,
@@ -120,9 +122,8 @@ internal class Ba31kGenieMotion {
         }
 
         fun droplet(fraction: Double, opening: Boolean, strength: Double): Float {
-            val phase = if (opening) fraction else 1 - fraction
-            val hold = if (opening) .12 else .17
-            return (strength * ease(phase / .06) * (1 - ease((phase - hold) / .40))).toFloat()
+            val release = if (opening) .86 else .76
+            return (.24 * strength * ease(fraction / .11) * ease((release - fraction) / .54)).toFloat()
         }
 
         fun backdrop(openFraction: Double, opening: Boolean): Double {
