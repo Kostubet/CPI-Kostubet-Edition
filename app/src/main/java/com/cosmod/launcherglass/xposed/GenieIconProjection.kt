@@ -2,6 +2,8 @@ package com.cosmod.launcherglass.xposed
 
 import android.graphics.Matrix
 import android.graphics.Rect
+import android.graphics.RectF
+import com.cosmod.launcherglass.util.AppGenieTrajectory
 import com.cosmod.launcherglass.util.AppWindowDeformation
 import com.cosmod.launcherglass.util.ProjectiveIconTransform
 
@@ -10,7 +12,36 @@ internal class GenieIconProjection {
     val matrix = FloatArray(16)
     private val iconTransform = ProjectiveIconTransform()
     private val iconMatrix = FloatArray(9)
-    fun center(deformation: AppWindowDeformation, crop: Rect): Boolean {
+    private val inverse = Matrix()
+    private val offset = FloatArray(2)
+
+    fun project(nativeIcon: Matrix, crop: Rect, icon: RectF, window: RectF, openFraction: Double,
+                perspective: GenieTransitionLayers.SharedProjection?): Boolean {
+        val tilted = perspective != null && share(nativeIcon, perspective, crop)
+        val alignment = AppGenieTrajectory.handoffWeight(openFraction, icon.height() / window.height())
+        if (alignment == 0f || !nativeIcon.invert(inverse)) return tilted
+        offset[0] = window.centerX() - icon.centerX()
+        offset[1] = window.centerY() - icon.centerY()
+        inverse.mapVectors(offset)
+        val x = offset[0].coerceIn(-crop.width() * .6f, crop.width() * .6f) * alignment
+        val y = offset[1].coerceIn(-crop.height() * .6f, crop.height() * .6f) * alignment
+        if (!x.isFinite() || !y.isFinite() || x == 0f && y == 0f) return tilted
+        if (!tilted) {
+            matrix.fill(0f)
+            matrix[0] = 1f
+            matrix[5] = 1f
+            matrix[10] = 1f
+            matrix[15] = 1f
+        }
+        // Translate the floating icon in its local space after applying perspective.
+        for (i in 0..3) {
+            matrix[i] += x * matrix[i + 12]
+            matrix[i + 4] += y * matrix[i + 12]
+        }
+        return true
+    }
+
+    private fun center(deformation: AppWindowDeformation, crop: Rect): Boolean {
         if (crop.isEmpty) return false
         val left = crop.left.toFloat()
         val top = crop.top.toFloat()
@@ -20,7 +51,7 @@ internal class GenieIconProjection {
             ProjectiveIconTransform.bounded(matrix, left, top, width, height)
     }
 
-    fun share(nativeIcon: Matrix, window: GenieTransitionLayers.SharedProjection, crop: Rect): Boolean {
+    private fun share(nativeIcon: Matrix, window: GenieTransitionLayers.SharedProjection, crop: Rect): Boolean {
         if (crop.isEmpty) return false
         val perspective = window.perspective ?: return false
         val appMatrix = window.nativeMatrix ?: return false

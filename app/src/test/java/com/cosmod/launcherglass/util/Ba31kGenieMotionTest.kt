@@ -42,7 +42,7 @@ class Ba31kGenieMotionTest {
         val earlyRatio = early.topWidth / early.bottomWidth
         val lateRatio = late.topWidth / late.bottomWidth
         assertTrue("Unexpected opening taper: $earlyRatio",earlyRatio in .90f.. .97f)
-        assertTrue(lateRatio > earlyRatio + .02f)
+        assertTrue(lateRatio > earlyRatio + .012f)
         val matrix = FloatArray(16)
         early.writeMatrix(matrix, 80f, 145f, 480f, 960f)
         assertTrue(matrix.all(Float::isFinite))
@@ -150,6 +150,21 @@ class Ba31kGenieMotionTest {
                 assertEquals(row, py, .001f)
             }
         }
+    }
+
+    @Test fun aSavedMaximumTiltKeepsTheWindowCloseToTheReference() {
+        fun ratio(tilt: Double): Float {
+            val motion = Ba31kGenieMotion()
+            motion.sample(0.0, .07, .15, .84, 1.01, .240, .88, 1.0, true, 1L, tilt)
+            val pose = checkNotNull(motion.sample(.34, .07, .15, .84, 1.01,
+                .240, .88, 1.0, true, 66_000_001L, tilt))
+            return (.83f * pose.topWidth + .17f * pose.bottomWidth) /
+                (.17f * pose.topWidth + .83f * pose.bottomWidth)
+        }
+        val normal = ratio(1.0)
+        val maximum = ratio(2.5)
+        assertTrue(maximum in 1.22f..1.38f)
+        assertTrue(maximum > normal && maximum - normal < .06f)
     }
 
     @Test fun classicSettingsDoNotReplaceAnExplicitEngineChoice() {

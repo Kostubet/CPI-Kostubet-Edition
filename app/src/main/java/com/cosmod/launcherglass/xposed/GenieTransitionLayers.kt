@@ -31,7 +31,7 @@ internal class GenieTransitionLayers(private val setter: Method, private val ide
     }
     private data class IconTarget(val pass: IconPass, val builder: Any, val crop: Rect)
     private data class Window(
-        val transaction: Any, val screen: RectF,
+        val transaction: Any, val screen: RectF, val nativeScreen: RectF, val openFraction: Double,
         val time: Long, val shared: SharedProjection?,
     )
     private data class ViewIcon(val view: View, val screen: RectF, val time: Long)
@@ -99,8 +99,9 @@ internal class GenieTransitionLayers(private val setter: Method, private val ide
         if (warpedIcons.remove(leash)) setter.invoke(builder, identity)
     }
 
-    fun stageWindow(transaction: Any, screen: RectF, time: Long, shared: SharedProjection?) {
-        windows.set(Window(transaction, RectF(screen), time, shared))
+    fun stageWindow(transaction: Any, screen: RectF, nativeScreen: RectF, openFraction: Double,
+                    time: Long, shared: SharedProjection?) {
+        windows.set(Window(transaction, screen, nativeScreen, openFraction, time, shared))
         matchLayers()
         matchView()
     }
@@ -113,29 +114,32 @@ internal class GenieTransitionLayers(private val setter: Method, private val ide
             if (window.time > pass.time) icons.remove() else windows.remove()
             return
         }
-        if (pass.transaction !== window.transaction || !pass.leash.isValid || !near(pass.screen, window)) return
+        if (pass.transaction !== window.transaction || !pass.leash.isValid || !near(pass.screen, window.nativeScreen)) return
         icons.remove()
         projectIcon(icon, window)
     }
 
     private fun projectIcon(icon: IconTarget, window: Window) {
-        val projection = projections.get()!!
-        val shared = window.shared ?: return
-        if (projection.share(icon.pass.native, shared, icon.crop)) {
+        val pass = icon.pass
+        runCatching {
+            val projection = projections.get()!!
+            val mapped = RectF(icon.crop)
+            pass.native.mapRect(mapped)
+            val iconScreen = mapped.takeUnless { it.isEmpty || !near(it, pass.screen) } ?: pass.screen
+            if (!projection.project(pass.native, icon.crop, iconScreen, window.screen,
+                    window.openFraction, window.shared)) return
             setter.invoke(icon.builder, projection.matrix)
-            warpedIcons.add(icon.pass.leash)
-            val count = projectedFrames.incrementAndGet()
-            if (count == 1L) GlassLogger.i("AppGenieTransition", "Icon uses the window's deformation")
+            warpedIcons.add(pass.leash)
+            if (projectedFrames.incrementAndGet() == 1L)
+                GlassLogger.i("AppGenieTransition", "Icon uses the window's motion")
+        }.onFailure {
+            GlassLogger.limited("AppGenieTransition", "iconProjection") { "Native icon retained: $it" }
         }
     }
 
-    private fun near(icon: RectF, window: Window): Boolean {
-        val bounds = window.screen
-        // The icon and native crop may have different bounds during handoff.
-        val tolerance = if (window.shared != null) .30f else .12f
-        return abs(icon.centerX() - bounds.centerX()) <= maxOf(8f, bounds.width() * tolerance) &&
-            abs(icon.centerY() - bounds.centerY()) <= maxOf(8f, bounds.height() * tolerance)
-    }
+    private fun near(icon: RectF, bounds: RectF): Boolean =
+        abs(icon.centerX() - bounds.centerX()) <= maxOf(8f, bounds.width() * .30f) &&
+            abs(icon.centerY() - bounds.centerY()) <= maxOf(8f, bounds.height() * .30f)
 
     fun installIcon(loader: ClassLoader, params: Class<*>, surface: GenieLauncherContract.Surface,
                     hooks: MutableList<XC_MethodHook.Unhook>, active: () -> Boolean) {
@@ -174,29 +178,26 @@ internal class GenieTransitionLayers(private val setter: Method, private val ide
     private fun matchView() {
         val window = windows.get() ?: return
         val icon = viewIcons.get() ?: return
-        if (abs(window.time - icon.time) > MATCH_NS || !near(icon.screen, window)) return
+        if (abs(window.time - icon.time) > MATCH_NS || !near(icon.screen, window.nativeScreen)) return
         viewIcons.remove()
         val shared = window.shared
-        if (shared == null) {
-            if(viewPoses.remove(icon.view)!=null)icon.view.postInvalidateOnAnimation()
-            return
-        }
-        projectView(icon, shared)
+        projectView(icon, window, shared)
     }
 
-    private fun projectView(icon: ViewIcon, shared: SharedProjection) {
+    private fun projectView(icon: ViewIcon, window: Window, shared: SharedProjection?) {
         val view = icon.view
         val projection = projections.get()!!
         val crop=Rect(0,0,view.width,view.height)
         val localToScreen = Matrix().apply {
             setRectToRect(RectF(crop), icon.screen, Matrix.ScaleToFit.FILL)
         }
-        if (projection.share(localToScreen, shared, crop)) {
-            val pose=projection.asMatrix()
-            viewPoses[view] = DrawPose(pose, icon.time)
-            projectedFrames.incrementAndGet()
-            view.postInvalidateOnAnimation()
+        if (!projection.project(localToScreen, crop, icon.screen, window.screen, window.openFraction, shared)) {
+            if (viewPoses.remove(view) != null) view.postInvalidateOnAnimation()
+            return
         }
+        viewPoses[view] = DrawPose(projection.asMatrix(), icon.time)
+        projectedFrames.incrementAndGet()
+        view.postInvalidateOnAnimation()
     }
 
     private fun installViewIcon(loader: ClassLoader, hooks: MutableList<XC_MethodHook.Unhook>,
