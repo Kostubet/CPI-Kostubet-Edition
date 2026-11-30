@@ -484,9 +484,35 @@ internal object NotificationBannerGlass {
         }
     }
 
+    private var radiusResources: android.content.res.Resources? = null
+    private var radiusConfiguration: Configuration? = null
+    private var radiusLimit = 0f
+
+    // Estimate a content-safe corner from native layout margins, not banner height.
+    // Cache by Resources/configuration so drawing does not repeatedly resolve resource names.
+    @android.annotation.SuppressLint("DiscouragedApi")
+    private fun bannerRadiusLimit(view: View): Float {
+        val res = view.resources
+        if (radiusResources === res && radiusConfiguration == res.configuration) return radiusLimit
+        fun dimension(name: String, pkg: String): Float? = runCatching {
+            val id = res.getIdentifier(name, "dimen", pkg)
+            if (id == 0) null else res.getDimension(id).takeIf { it.isFinite() && it > 0f }
+        }.getOrNull()
+        val x = dimension("oplus_notification_2025_margin", "com.android.systemui")
+            ?: dimension("notification_icon_circle_start", "android")
+        val y = dimension("oplus_notification_headerless_margin_twoline", "com.android.systemui")
+            ?: dimension("notification_headerless_margin_twoline", "android")
+        radiusLimit = if (x != null && y != null) x + y + kotlin.math.sqrt(2f * x * y)
+            else dimension("notification_corner_radius", "com.android.systemui")
+                ?: 16f * res.displayMetrics.density
+        radiusResources = res
+        radiusConfiguration = Configuration(res.configuration)
+        return radiusLimit
+    }
+
     private fun drawGlass(canvas:Canvas,view:View,row:View,frame:AlertBackdrop.Frame?,height:Int):Boolean {
         bounds.set(0f, 0f, view.width.toFloat(), height.toFloat())
-        val radius = minOf(bounds.height() * corner / 100f, bounds.width() * .5f)
+        val radius = minOf(bounds.height() * corner / 100f, bounds.width() * .5f, bannerRadiusLimit(view))
         val live=frame!=null && AlertGlassLens.renderBanner(canvas,view,lens,frame,bounds,radius)
         if(!live && !BannerTextContrast.has(row))return false
         val darkTheme=view.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK==Configuration.UI_MODE_NIGHT_YES
