@@ -101,7 +101,7 @@ internal object AlertGlassLens {
         val fogStrength=if(menuStyle==null)WallpaperGlow.amount(hazeStyle) else 0f
         val economy=com.cosmod.launcherglass.util.PerformancePolicy.economy
         val fogRadius=if(fogStrength>0 && !economy)edgeFogRadius(prefs,min(w,h))else 0f
-        val rounding=if(menuStyle!=null)corner/minOf(bounds.width(),bounds.height())
+        val rounding=if(menuStyle!=null || scope==GlassSurface.BANNERS)corner/minOf(bounds.width(),bounds.height())
             else prefs.getInt("island_glass_corner",30).coerceIn(0,50)/100f
         val edge=min(w,h)
         val density=view.resources.displayMetrics.density
