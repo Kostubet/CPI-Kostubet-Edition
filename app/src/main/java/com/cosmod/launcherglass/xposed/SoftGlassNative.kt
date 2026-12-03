@@ -143,6 +143,7 @@ internal object SoftGlassNative {
         private val nodes = WeakHashMap<RenderNode, Binding>()
         private val drawables = WeakHashMap<Drawable, Surface>()
         private val rebound = WeakHashMap<RuntimeShader, Pair<Applied?, WeakReference<RenderEffect>>>()
+        private val recentEffects = LruCache<RuntimeShader, RenderEffect>(64)
         private val sliderMaterial = if (sidebar) null else SoftGlassSliderMaterial(context)
         val panelTargets = SoftGlassPanelTargets({ Surface.CONTROL in profiles }) { canvas, drawable, target ->
             if (Looper.myLooper() != Looper.getMainLooper()) return@SoftGlassPanelTargets
@@ -150,7 +151,7 @@ internal object SoftGlassNative {
             val state = state(view, target) ?: return@SoftGlassPanelTargets
             sliderMaterial?.draw(canvas, drawable, view, state.profile, target.kind, target.radius, state.dark, state.x, state.y)
         }
-        private val sources = LruCache<String, String>(16)
+        private val sources = LruCache<String, String>(64)
         private val materialBuilders = hashSetOf<Method>()
         private val materialDraws = hashSetOf<Method>()
         private val keyguard = context.getSystemService(KeyguardManager::class.java)
@@ -456,6 +457,7 @@ internal object SoftGlassNative {
                 ?: RenderEffect.createRuntimeShaderEffect(shader, SoftGlassShader.INPUT).also {
                     rebound[shader] = state to WeakReference(it)
                 }
+            recentEffects.put(shader, effect)
             if (binding.mode == null) binding.setter.invoke(node, effect) else binding.setter.invoke(node, effect, binding.mode)
         }
 

@@ -472,7 +472,9 @@ internal object LockscreenGlass {
                 (clockAmount>0f || clockAnimator!=null)){
                 finishClockTransition()
             }
-            if(!show && (!locked || profiles.isEmpty() && !softActivities) && clockAnimator==null && clockHandoff==null)LockscreenBackdrop.stop()
+            if(!show && (!locked || profiles.isEmpty() && !softActivities) && clockAnimator==null && clockHandoff==null){
+                LockscreenBackdrop.stop(keepStatic=profiles.isNotEmpty() && !keyguardOccluded,clockRadius=profiles[Surface.CLOCK]?.sourceRadius(Surface.CLOCK))
+            }
             return
         }
         visible=show
@@ -581,9 +583,9 @@ internal object LockscreenGlass {
         if(!visible){
             // Keep a bounded static backdrop ready for the next wake.
             // Live wallpaper capture and blur jobs stop in AOD.
-            val sleeping=(!interactive || dozing) && !keyguardOccluded && isLockscreenLocked()
+            val keepStatic=profiles.isNotEmpty() && !keyguardOccluded
             val clockRadius=profiles[Surface.CLOCK]?.sourceRadius(Surface.CLOCK)
-            if(!LockscreenBackdrop.stop(keepStatic=sleeping,clockRadius=clockRadius)){
+            if(!LockscreenBackdrop.stop(keepStatic=keepStatic,clockRadius=clockRadius)){
                 views.values.forEach {it.discard()}
             }
         }
