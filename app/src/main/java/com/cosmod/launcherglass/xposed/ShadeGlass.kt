@@ -28,11 +28,30 @@ internal object ShadeGlass {
         val root = loader.loadClass("com.oplus.systemui.plugins.qs.OplusQSRootView")
         val native = ShadeNativeBlur(context, loader, { background }, { true })
         val draw = ViewGroup::class.java.getDeclaredMethod("dispatchDraw", Canvas::class.java)
-        XposedBridge.hookMethod(draw, object : XC_MethodHook() {
-            override fun beforeHookedMethod(param: MethodHookParam) {
-                if (background != null && root.isInstance(param.thisObject)) native.observe(param.thisObject as View)
+        var unhook: XC_MethodHook.Unhook? = null
+        lateinit var installObserver: () -> Unit
+        val detachListener = object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {}
+            override fun onViewDetachedFromWindow(v: View) {
+                v.removeOnAttachStateChangeListener(this)
+                if (unhook == null) installObserver()
             }
-        })
+        }
+        installObserver = {
+            unhook = XposedBridge.hookMethod(draw, object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    if (background != null && root.isInstance(param.thisObject)) {
+                        val view = param.thisObject as View
+                        native.observe(view)
+                        view.removeOnAttachStateChangeListener(detachListener)
+                        view.addOnAttachStateChangeListener(detachListener)
+                        unhook?.unhook()
+                        unhook = null
+                    }
+                }
+            })
+        }
+        installObserver()
         installed = true
         GlassLogger.i("ShadeGlass", "Native control-center backdrop adapter installed")
     }
